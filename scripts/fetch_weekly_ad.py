@@ -174,11 +174,10 @@ def pdf_attachments(message: Message) -> list[tuple[str, bytes]]:
 
 def list_matching_messages(client: imaplib.IMAP4_SSL, start: date) -> list[dict[str, Any]]:
     since = (start - timedelta(days=LOOKBACK_DAYS)).strftime("%d-%b-%Y")
-    # Standard IMAP SUBJECT is a substring test. Include the stable sender as
-    # a second path for wording changes, plus the generic subject for forwards.
+    # Accept both observed subject forms without coupling the job to one sender.
     status, response = client.uid(
         "search", None, "SINCE", since, "OR",
-        "FROM", '"kbird@afiama.com"', "OR", "SUBJECT", '"Web Ad"',
+        "SUBJECT", '"Web Ad"',
         "SUBJECT", '"Web Ads"',
     )
     if status != "OK" or not response:
