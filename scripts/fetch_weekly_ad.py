@@ -7,6 +7,7 @@ import imaplib
 import json
 import os
 import re
+import subprocess
 import ssl
 import sys
 from datetime import date, datetime, timedelta
@@ -35,7 +36,15 @@ SUMMARY_PATH = Path("work/weekly-ad-summary.json")
 EXPECTED_PAGE_COUNT = 4
 IMAGE_WIDTH = 998
 DENVER_TIMEZONE = "America/Denver"
-WEEK_RE = re.compile(r"\bWK\s*0?(\d{1,2})\b", re.IGNORECASE)
+DATE_RE = re.compile(
+    r"\bprices\s+effective\s+(January|February|March|April|May|June|July|August|"
+    r"September|October|November|December)\s+(\d{1,2})\s*[-–—−]\s*"
+    r"(?:(January|February|March|April|May|June|July|August|September|October|"
+    r"November|December)\s+)?(\d{1,2})\s*,?\s*(\d{4})\b",
+    re.IGNORECASE,
+)
+LOOKBACK_DAYS = 35
+MAX_MESSAGES_PER_MAILBOX = 50
 INTERNALDATE_RE = re.compile(rb'INTERNALDATE "([^"]+)"')
 
 
@@ -48,14 +57,6 @@ def require_env(name: str) -> str:
     if not value:
         raise WeeklyAdError(f"Missing required environment variable: {name}")
     return value
-
-
-def subject_week_numbers(subject: str) -> list[int]:
-    return [
-        week
-        for match in WEEK_RE.finditer(subject)
-        if 1 <= (week := int(match.group(1))) <= 53
-    ]
 
 
 def target_ad_period(now: datetime | None = None) -> tuple[int, date, date]:
@@ -110,28 +111,21 @@ def all_mail_mailbox(client: imaplib.IMAP4_SSL) -> str | None:
     return None
 
 
-def select_search_mailbox(client: imaplib.IMAP4_SSL) -> str:
-    candidates = [
-        "t-t-affiliated-ad-image",
-        all_mail_mailbox(client),
-        '"[Gmail]/All Mail"',
-        "INBOX",
-    ]
-    tried: set[str] = set()
-    for mailbox in candidates:
-        if not mailbox or mailbox in tried:
+def search_mailboxes(client: imaplib.IMAP4_SSL):
+    """Try All Mail even if the custom label exists but has no matching ad."""
+    for mailbox in dict.fromkeys((
+        all_mail_mailbox(client), '"[Gmail]/All Mail"',
+        "t-t-affiliated-ad-image", "INBOX",
+    )):
+        if not mailbox:
             continue
-        tried.add(mailbox)
         try:
             status, _ = client.select(mailbox, readonly=True)
         except imaplib.IMAP4.error:
             continue
         if status == "OK":
             print(f"Searching mailbox {mailbox} in read-only mode.")
-            return mailbox
-    raise WeeklyAdError(
-        "Could not select the t-t-affiliated-ad-image label, Gmail All Mail, or INBOX for searching."
-    )
+            yield mailbox
 
 
 def internal_timestamp(metadata: bytes) -> float:
@@ -178,78 +172,101 @@ def pdf_attachments(message: Message) -> list[tuple[str, bytes]]:
     return attachments
 
 
-def list_matching_messages(client: imaplib.IMAP4_SSL) -> list[dict[str, Any]]:
-    print('Searching Gmail for messages with a subject containing "Web Ad".')
-    status, response = client.uid("search", None, "SUBJECT", '"Web Ad"')
+def list_matching_messages(client: imaplib.IMAP4_SSL, start: date) -> list[dict[str, Any]]:
+    since = (start - timedelta(days=LOOKBACK_DAYS)).strftime("%d-%b-%Y")
+    # Standard IMAP SUBJECT is a substring test. Include the stable sender as
+    # a second path for wording changes, plus the generic subject for forwards.
+    status, response = client.uid(
+        "search", None, "SINCE", since, "OR",
+        "FROM", '"kbird@afiama.com"', "OR", "SUBJECT", '"Web Ad"',
+        "SUBJECT", '"Web Ads"',
+    )
     if status != "OK" or not response:
         raise WeeklyAdError("Gmail IMAP search failed.")
-
-    uids = response[0].split()
-    if not uids:
-        raise WeeklyAdError('No Gmail messages found with a subject containing "Web Ad".')
-
     candidates: list[dict[str, Any]] = []
-    for index, uid in enumerate(reversed(uids), start=1):
-        message, received_at = fetch_message(client, uid)
-        subject = str(message.get("Subject", ""))
+    for uid in reversed((response[0] or b"").split()[-MAX_MESSAGES_PER_MAILBOX:]):
+        try:
+            message, received_at = fetch_message(client, uid)
+        except WeeklyAdError as exc:
+            print(f"Skipped unavailable mail candidate: {exc}")
+            continue
         attachments = pdf_attachments(message)
-        weeks = subject_week_numbers(subject)
-        print(
-            f"Candidate {index}: subject={subject!r}, weeks={weeks or 'none'}, "
-            f"pdf_attachments={len(attachments)}"
-        )
         if attachments:
-            candidates.append(
-                {
-                    "subject": subject,
-                    "received_at": received_at,
-                    "weeks": weeks,
-                    "attachments": attachments,
-                }
-            )
-
-    if not candidates:
-        raise WeeklyAdError('No "Web Ad" email had a PDF attachment.')
+            candidates.append({
+                "subject": str(message.get("Subject", "")),
+                "received_at": received_at,
+                "attachments": attachments,
+            })
     return candidates
 
 
-def pdf_page_count(pdf_bytes: bytes) -> int:
-    return len(PdfReader(BytesIO(pdf_bytes)).pages)
+def printed_period(text: str) -> tuple[date, date] | None:
+    match = DATE_RE.search(text)
+    if not match:
+        return None
+    month, day, end_month, end_day, year = match.groups()
+    try:
+        month_num = datetime.strptime(month.title(), "%B").month
+        end_month_num = datetime.strptime(end_month.title(), "%B").month if end_month else month_num
+        # The single printed year applies to the ending date. For Dec–Jan,
+        # the start is necessarily in the preceding year.
+        start = date(int(year) - (end_month_num < month_num), month_num, int(day))
+        end = date(int(year), end_month_num, int(end_day))
+    except ValueError:
+        return None
+    return (start, end) if end - start == timedelta(days=6) else None
 
 
-def select_pdf(candidates: list[dict[str, Any]], target_week: int) -> tuple[bytes, str, str, str]:
-    matching_week = sorted(
-        (candidate for candidate in candidates if target_week in candidate["weeks"]),
-        key=lambda item: item["received_at"],
-        reverse=True,
-    )
-
-    if not matching_week:
-        found_weeks = sorted({week for candidate in candidates for week in candidate["weeks"]})
-        found_label = ", ".join(f"WK{week:02d}" for week in found_weeks) if found_weeks else "none"
-        raise WeeklyAdError(
-            f'No matching "Web Ad" email with a PDF attachment had target week WK{target_week:02d}. '
-            f"Week indicators found: {found_label}."
+def read_pdf_period(pdf_bytes: bytes) -> tuple[date, date] | None:
+    if len(PdfReader(BytesIO(pdf_bytes)).pages) != EXPECTED_PAGE_COUNT:
+        return None
+    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as document:
+        page = document[0]
+        period = printed_period(page.get_text())
+        if period:
+            return period
+        masthead = pymupdf.Rect(0, 0, page.rect.width, page.rect.height * 0.42)
+        image = page.get_pixmap(dpi=115, clip=masthead, colorspace=pymupdf.csGRAY, alpha=False)
+        ocr = subprocess.run(
+            ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "11"],
+            input=image.tobytes("png"), capture_output=True, check=True, timeout=20,
+            env={**os.environ, "OMP_THREAD_LIMIT": "1"},
         )
+        return printed_period(ocr.stdout.decode("utf-8", errors="replace"))
 
-    invalid_attachments: list[str] = []
-    for candidate in matching_week:
+
+def select_pdf(
+    candidates: list[dict[str, Any]], start: date, end: date
+) -> tuple[bytes, str, str] | None:
+    for candidate in sorted(candidates, key=lambda item: item["received_at"], reverse=True):
         for filename, pdf_bytes in candidate["attachments"]:
-            print(f"Checking PDF attachment {filename!r} from subject {candidate['subject']!r}.")
             try:
-                page_count = pdf_page_count(pdf_bytes)
+                period = read_pdf_period(pdf_bytes)
             except Exception as exc:
-                invalid_attachments.append(f"{filename!r} was not a readable PDF ({exc})")
+                print(f"Skipped unreadable attachment ({type(exc).__name__}).")
                 continue
+            if period == (start, end):
+                return pdf_bytes, candidate["subject"], filename
+    return None
 
-            print(f"Attachment {filename!r} has {page_count} page(s).")
-            if page_count == EXPECTED_PAGE_COUNT:
-                return pdf_bytes, candidate["subject"], filename, f"WK{target_week:02d}"
-            invalid_attachments.append(f"{filename!r} had {page_count} page(s)")
 
-    details = "; ".join(invalid_attachments)
+def find_ad(client: imaplib.IMAP4_SSL, start: date, end: date) -> tuple[bytes, str, str]:
+    searched = []
+    for mailbox in search_mailboxes(client):
+        searched.append(mailbox)
+        try:
+            candidates = list_matching_messages(client, start)
+        except WeeklyAdError as exc:
+            print(f"Mailbox lookup did not complete: {exc}")
+            continue
+        print(f"Found {len(candidates)} recent email(s) with PDF attachments.")
+        selected = select_pdf(candidates, start, end)
+        if selected is not None:
+            return selected
     raise WeeklyAdError(
-        f"No WK{target_week:02d} PDF attachment had exactly {EXPECTED_PAGE_COUNT} pages. Checked: {details}"
+        f"No four-page circular with verified printed dates {start} through {end}. "
+        f"Searched: {', '.join(searched) or 'no selectable mailboxes'}. "
+        "Existing public ad was not replaced."
     )
 
 
@@ -291,9 +308,8 @@ def main() -> int:
     try:
         target_week, ad_start, ad_end = target_ad_period()
         client = connect_to_gmail()
-        select_search_mailbox(client)
-        candidates = list_matching_messages(client)
-        pdf_bytes, subject, filename, week_indicator = select_pdf(candidates, target_week)
+        pdf_bytes, subject, filename = find_ad(client, ad_start, ad_end)
+        week_indicator = f"WK{target_week:02d}"
         image_bytes = render_pdf_pages(pdf_bytes)
 
         OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
